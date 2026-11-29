@@ -2,6 +2,9 @@ output "ansible-server-public-ip" {
  	description = "Public IP address ansible Server"
   	value = aws_instance.ansible_server.public_ip
 }
+output "ansible_server_private_ip" {
+  value = aws_instance.ansible_server.private_ip
+}
 output "node1-private-ip" {
  	description = "Private IP address of node1 Server"
   	value = aws_instance.ansible_node1.private_ip
