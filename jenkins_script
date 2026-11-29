@@ -1,0 +1,94 @@
+pipeline {
+    agent any
+
+    parameters {
+        booleanParam(name: 'autoApprove', defaultValue: false, description: 'Automatically run apply after generating plan?')
+        choice(name: 'action', choices: ['apply', 'destroy'], description: 'Select the action to perform')
+    }
+
+    environment {
+        AWS_ACCESS_KEY_ID     = credentials('aws-access-key-id')
+        AWS_SECRET_ACCESS_KEY = credentials('aws-secret-access-key')
+        AWS_DEFAULT_REGION    = 'ap-southeast-1'
+        ANSIBLE_SSH_CREDS     = credentials('ansible-server-creds')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                git branch: 'master', url: 'https://github.com/kiran-sehgal/ansible_lab_setup_using_terraform.git'
+            }
+        }
+        stage('Terraform init') {
+            steps {
+                sh 'terraform init'
+            }
+        }
+        stage('Plan') {
+            steps {
+                sh 'terraform plan -out tfplan'
+                sh 'terraform show -no-color tfplan > tfplan.txt'
+            }
+        }
+        stage('Apply / Destroy') {
+            steps {
+                script {
+                    if (params.action == 'apply') {
+                        if (!params.autoApprove) {
+                            def plan = readFile 'tfplan.txt'
+                            input message: "Do you want to apply the plan?",
+                            parameters: [text(name: 'Plan', description: 'Please review the plan', defaultValue: plan)]
+                        }
+                        sh "terraform ${params.action} -input=false tfplan"
+                    } else if (params.action == 'destroy') {
+                        sh "terraform ${params.action} --auto-approve"
+                    } else {
+                        error "Invalid action selected. Please choose either 'apply' or 'destroy'."
+                    }
+                }
+            }
+        }
+        stage('Add Ansible Server to Publish Over SSH') {
+            when {
+                expression { params.action == 'apply' }
+            }
+            steps {
+                script {
+                    // 1. Fetch the private IP from Terraform output
+                    def privateIp = sh(script: 'terraform output -raw ansible_server_private_ip', returnStdout: true).trim()
+                    echo "Registering Ansible Server Private IP: ${privateIp}"
+
+                    // 2. Programmatically configure Publish Over SSH
+                    def jenkins = jenkins.model.Jenkins.get()
+                    def sshDesc = jenkins.getDescriptorByType(jenkins.plugins.publish_over_ssh.BapSshPublisherPlugin.Descriptor.class)
+                    
+                    def serverName = "ansible-server"
+                    def remoteDir  = "/home/${env.ANSIBLE_SSH_CREDS_USR}"
+                    
+                    // Create new Host Configuration with Username & Password
+                    def newHost = new jenkins.plugins.publish_over_ssh.BapSshHostConfiguration(
+                        serverName,                 // Name
+                        privateIp,                  // Hostname (Private IP)
+                        env.ANSIBLE_SSH_CREDS_USR,  // Username
+                        env.ANSIBLE_SSH_CREDS_PSW,  // Password
+                        remoteDir,                  // Remote Directory
+                        22,                         // Port
+                        300000,                     // Timeout (ms)
+                        false,                      // Override Key
+                        "",                         // Key Path
+                        "",                         // Key
+                        false                       // Disable Exec
+                    )
+
+                    // Replace existing entry if it already exists, otherwise append
+                    def hostConfigs = sshDesc.getHostConfigurations().findAll { it.name != serverName }
+                    hostConfigs.add(newHost)
+                    
+                    sshDesc.setHostConfigurations(hostConfigs)
+                    sshDesc.save()
+                }
+            }
+        }
+    }
+}
+
